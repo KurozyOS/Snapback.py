@@ -5,6 +5,9 @@ Asynchronous HTTP/S screenshot and reconnaissance tool with device fingerprintin
 **Author:** kurozy
 **Version:** 1.0.0
 
+## Original idea
+[fkasler](https://github.com/fkasler/snapback)
+
 ## Features
 
 - **Mass Screenshots** - Capture screenshots of web targets at scale using Playwright
@@ -21,11 +24,11 @@ Asynchronous HTTP/S screenshot and reconnaissance tool with device fingerprintin
 ```bash
 # Clone the repository
 git clone https://github.com/kurozyOS/snapback.py.git
-cd snapback
+cd Snapback.py
 
 # Create virtual environment
-python3 -m venv venv
-source venv/bin/activate  # On Windows: venv\Scripts\activate
+python3 -m venv .venv
+source .venv/bin/activate  # On Windows: venv\Scripts\activate
 
 # Install dependencies
 pip install -r requirements.txt
