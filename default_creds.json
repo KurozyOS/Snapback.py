@@ -1,0 +1,94 @@
+{
+  "AcmeCam": {
+    "CamSeries": {
+      "*": {
+        "auth_type": "form",
+        "creds": ["admin:admin", "admin:password", "admin:1234", "admin:"],
+        "form": {
+          "username_selector": "input[name='username'], input[name='user'], input[type='text']:first-of-type, input#username",
+          "password_selector": "input[name='password'], input[type='password']",
+          "submit_selector": "button[type='submit'], input[type='submit'], button:has-text('Login'), button:has-text('Sign')"
+        }
+      }
+    }
+  },
+  "HP": {
+    "LaserJet": {
+      "*": {
+        "auth_type": "form",
+        "creds": ["admin:", "admin:admin", "root:"],
+        "form": {
+          "username_selector": "input[name='username'], input[name='userName'], input#username",
+          "password_selector": "input[name='password'], input[name='Password'], input#password",
+          "submit_selector": "button[type='submit'], input[type='submit'], #signInButton"
+        }
+      }
+    }
+  },
+  "Cisco": {
+    "IOS": {
+      "*": {
+        "auth_type": "basic",
+        "creds": ["admin:admin", "cisco:cisco", "admin:password", "admin:cisco", "admin:"]
+      }
+    }
+  },
+  "Linksys": {
+    "Router": {
+      "*": {
+        "auth_type": "basic",
+        "creds": ["admin:admin", "admin:", ":admin", "admin:password"]
+      }
+    }
+  },
+  "NETGEAR": {
+    "Router": {
+      "*": {
+        "auth_type": "basic",
+        "creds": ["admin:password", "admin:admin", "admin:1234", "admin:"]
+      }
+    }
+  },
+  "Synology": {
+    "DSM": {
+      "*": {
+        "auth_type": "form",
+        "creds": ["admin:", "admin:admin", "admin:synology"],
+        "form": {
+          "username_selector": "input[name='username'], input#login_username",
+          "password_selector": "input[name='passwd'], input#login_passwd",
+          "submit_selector": "button[type='submit'], #login-btn"
+        }
+      }
+    }
+  },
+  "QNAP": {
+    "QTS": {
+      "*": {
+        "auth_type": "form",
+        "creds": ["admin:admin", "admin:qnap", "admin:"],
+        "form": {
+          "username_selector": "input[name='username'], input#username",
+          "password_selector": "input[name='pwd'], input#pwd",
+          "submit_selector": "button[type='submit'], #loginBtn"
+        }
+      }
+    }
+  },
+  "Hikvision": {
+    "IPCamera": {
+      "*": {
+        "auth_type": "basic",
+        "creds": ["admin:12345", "admin:admin", "admin:"]
+      }
+    }
+  },
+  "Dahua": {
+    "IPCamera": {
+      "*": {
+        "auth_type": "basic",
+        "creds": ["admin:admin", "admin:dahua", "admin:"]
+      }
+    }
+  }
+}

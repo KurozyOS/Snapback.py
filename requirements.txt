@@ -1,0 +1,6 @@
+playwright
+httpx
+mmh3
+packaging
+flask
+defusedxml

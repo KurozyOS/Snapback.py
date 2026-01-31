@@ -1,0 +1,242 @@
+[
+  {
+    "name": "AcmeCam EWS",
+    "vendor": "AcmeCam",
+    "product": "CamSeries",
+    "category": "camera",
+    "auth_type": "form",
+    "evidence": {
+      "header": [
+        {"header_name": "server", "pattern": "GoAhead"},
+        {"header_name": "x-powered-by", "pattern": "EmbeddedWS"}
+      ],
+      "title": [{"pattern": "Embedded Web Server"}],
+      "html":  [{"pattern": "id=\"ews-container\""}],
+      "meta":  [{"name": "generator", "pattern": "AcmeCam EWS ([\\d.]+)"}],
+      "paths": [{"path": "/system.xml", "pattern": "<Model>([^<]+)</Model>"}]
+    },
+    "extract": {
+      "model": ["paths:/system.xml:1"],
+      "version": ["meta:generator:1"]
+    },
+    "confidence": 90,
+    "min_score": 25
+  },
+  {
+    "name": "AcmeCam Basic Area",
+    "vendor": "AcmeCam",
+    "product": "CamSeries",
+    "category": "camera",
+    "auth_type": "basic",
+    "evidence": {
+      "realm": [{"pattern": "AcmeCam EWS"}]
+    },
+    "extract": {},
+    "confidence": 80,
+    "min_score": 20
+  },
+  {
+    "name": "HP LaserJet EWS",
+    "vendor": "HP",
+    "product": "LaserJet",
+    "category": "printer",
+    "auth_type": "form",
+    "evidence": {
+      "header": [
+        {"header_name": "server", "pattern": "HP-ChaiSOE|HP HTTP Server|HP-ChaiServer"}
+      ],
+      "title": [{"pattern": "HP (LaserJet|Color LaserJet|OfficeJet|Printer)"}],
+      "html": [{"pattern": "hp-?(laserjet|officejet)|Hewlett-?Packard|hplogo"}],
+      "meta": [{"name": "generator", "pattern": "HP Embedded Web Server"}],
+      "paths": [{"path": "/DevMgmt/ProductConfigDyn.xml", "pattern": "<prdcfgdyn:ProductInformation>"}]
+    },
+    "extract": {
+      "model": ["title:0"],
+      "version": ["meta:generator:1"]
+    },
+    "confidence": 85,
+    "min_score": 25
+  },
+  {
+    "name": "HP LaserJet Basic",
+    "vendor": "HP",
+    "product": "LaserJet",
+    "category": "printer",
+    "auth_type": "basic",
+    "evidence": {
+      "realm": [{"pattern": "HP LaserJet|HP Printer|HP-ChaiSOE"}]
+    },
+    "extract": {},
+    "confidence": 75,
+    "min_score": 20
+  },
+  {
+    "name": "Cisco IOS Web Interface",
+    "vendor": "Cisco",
+    "product": "IOS",
+    "category": "router",
+    "auth_type": "basic",
+    "evidence": {
+      "header": [
+        {"header_name": "server", "pattern": "cisco-IOS"}
+      ],
+      "realm": [{"pattern": "level_15_access|level_1_access"}],
+      "title": [{"pattern": "Cisco (Router|Switch|IOS|Systems)"}],
+      "html": [{"pattern": "cisco[_-]?systems|CiscoSystems|ciscologo"}]
+    },
+    "extract": {
+      "model": ["title:0"]
+    },
+    "confidence": 90,
+    "min_score": 30
+  },
+  {
+    "name": "Linksys Router",
+    "vendor": "Linksys",
+    "product": "Router",
+    "category": "router",
+    "auth_type": "basic",
+    "evidence": {
+      "header": [
+        {"header_name": "server", "pattern": "Linksys"}
+      ],
+      "realm": [{"pattern": "Linksys|WRT[0-9]+|E[0-9]{4}"}],
+      "title": [{"pattern": "Linksys|WRT[0-9]+|E[0-9]{4}|Linksys Smart Wi-Fi"}],
+      "html": [{"pattern": "linksys_logo|LinksysSmartWiFi|/JNAP/"}]
+    },
+    "extract": {
+      "model": ["title:0"]
+    },
+    "confidence": 80,
+    "min_score": 30
+  },
+  {
+    "name": "NETGEAR Router",
+    "vendor": "NETGEAR",
+    "product": "Router",
+    "category": "router",
+    "auth_type": "basic",
+    "evidence": {
+      "header": [
+        {"header_name": "server", "pattern": "NETGEAR"}
+      ],
+      "realm": [{"pattern": "NETGEAR"}],
+      "title": [{"pattern": "NETGEAR|Nighthawk|Orbi|NETGEAR Router"}],
+      "html": [{"pattern": "netgear_logo|NETGEAR_|netgear\\.com"}]
+    },
+    "extract": {
+      "model": ["title:0"]
+    },
+    "confidence": 85,
+    "min_score": 30
+  },
+  {
+    "name": "Synology DSM",
+    "vendor": "Synology",
+    "product": "DSM",
+    "category": "nas",
+    "auth_type": "form",
+    "evidence": {
+      "title": [{"pattern": "^Synology|DiskStation Manager|DSM$"}],
+      "html": [{"pattern": "SYNO\\.API\\.Info|SYNO\\.Core|synology_logo|webapi/entry\\.cgi"}],
+      "paths": [{"path": "/webman/info.cgi", "pattern": "\"model\"\\s*:\\s*\"([^\"]+)\""}]
+    },
+    "extract": {
+      "model": ["paths:/webman/info.cgi:1"]
+    },
+    "confidence": 90,
+    "min_score": 35
+  },
+  {
+    "name": "QNAP QTS",
+    "vendor": "QNAP",
+    "product": "QTS",
+    "category": "nas",
+    "auth_type": "form",
+    "evidence": {
+      "header": [
+        {"header_name": "server", "pattern": "http server.*QNAP"}
+      ],
+      "title": [{"pattern": "^QNAP|QTS|Turbo NAS"}],
+      "html": [{"pattern": "qnap_logo|cgi-bin/authLogin\\.cgi|QTS_REMEMBER_ME|QNAP Systems"}],
+      "paths": [{"path": "/cgi-bin/authLogin.cgi", "pattern": "QTS"}]
+    },
+    "extract": {
+      "model": ["title:0"]
+    },
+    "confidence": 85,
+    "min_score": 35
+  },
+  {
+    "name": "Hikvision IPCamera",
+    "vendor": "Hikvision",
+    "product": "IPCamera",
+    "category": "camera",
+    "auth_type": "basic",
+    "evidence": {
+      "header": [
+        {"header_name": "server", "pattern": "DNVRS-Webs|App-webs|DVRDVS-Webs|Hikvision"}
+      ],
+      "realm": [{"pattern": "Hikvision|DS-|iVMS|DVR|NVR"}],
+      "title": [{"pattern": "Hikvision|HIKVIS|DS-[0-9]"}],
+      "html": [{"pattern": "hikvision|doc/page/login\\.asp|/ISAPI/|isapi_logo"}]
+    },
+    "extract": {
+      "model": ["title:0"]
+    },
+    "confidence": 90,
+    "min_score": 30
+  },
+  {
+    "name": "Hikvision IPCamera Form",
+    "vendor": "Hikvision",
+    "product": "IPCamera",
+    "category": "camera",
+    "auth_type": "form",
+    "evidence": {
+      "title": [{"pattern": "Hikvision|Device Login|DS-[0-9]"}],
+      "html": [{"pattern": "doc/page/login\\.asp|hikvision-logo|isSecurityQuestion"}]
+    },
+    "extract": {
+      "model": ["title:0"]
+    },
+    "confidence": 80,
+    "min_score": 25
+  },
+  {
+    "name": "Dahua IPCamera",
+    "vendor": "Dahua",
+    "product": "IPCamera",
+    "category": "camera",
+    "auth_type": "basic",
+    "evidence": {
+      "header": [
+        {"header_name": "server", "pattern": "Dahua"}
+      ],
+      "realm": [{"pattern": "Dahua|DH-|NVR[0-9]|DVR[0-9]"}],
+      "title": [{"pattern": "Dahua|WEB SERVICE|DH-[A-Z]"}],
+      "html": [{"pattern": "dahua_logo|dahua-ui|rpc\\.cgi\\?|RPC_Loadfile"}]
+    },
+    "extract": {
+      "model": ["title:0"]
+    },
+    "confidence": 85,
+    "min_score": 30
+  },
+  {
+    "name": "Dahua IPCamera Form",
+    "vendor": "Dahua",
+    "product": "IPCamera",
+    "category": "camera",
+    "auth_type": "form",
+    "evidence": {
+      "title": [{"pattern": "Dahua|Login|DH-[A-Z]"}],
+      "html": [{"pattern": "dahua_logo|loginEx\\(|js/login\\.js|dahua-login"}]
+    },
+    "extract": {
+      "model": ["title:0"]
+    },
+    "confidence": 75,
+    "min_score": 25
+  }
+]
