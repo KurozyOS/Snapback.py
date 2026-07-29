@@ -90,6 +90,7 @@ import threading
 import shutil
 import io
 import hashlib
+from dataclasses import dataclass, field
 from urllib.parse import urlparse, urljoin
 
 # Configure logging - default to WARNING, can be changed via --verbose flag
@@ -344,9 +345,9 @@ def mask_credentials(creds: str, reveal: bool = False) -> str:
     return creds
 
 # --- Database Functions ---
-def setup_database(db_path: str):
+def setup_database(db_path: str, check_same_thread: bool = True):
     """Initializes the SQLite database and creates/updates the results table. Enables WAL + busy timeout."""
-    conn = sqlite3.connect(db_path)
+    conn = sqlite3.connect(db_path, check_same_thread=check_same_thread)
     try:
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
@@ -411,6 +412,168 @@ def setup_database(db_path: str):
 
     conn.commit()
     return conn
+
+@dataclass
+class ScanResult:
+    """One row of the results table, with technology decoded to a dict (or None)."""
+    url: str
+    final_url: str | None = None
+    status: str | None = None
+    screenshot_path: str | None = None
+    html_path: str | None = None
+    notes: str | None = None
+    is_flagged: int = 0
+    is_login: int = 0
+    technology: dict | None = None
+    successful_creds: str | None = None
+
+class ResultStore:
+    """Owns the results SQLite table: the connection, the async write lock, and all queries.
+
+    Async write methods (scanner pipeline) are serialized with an asyncio.Lock;
+    sync methods (Flask GUI threads, reports) are serialized with a threading.Lock
+    on a check_same_thread=False connection.
+    """
+
+    def __init__(self, conn):
+        self.conn = conn
+        self.conn.row_factory = sqlite3.Row
+        self.db_lock = asyncio.Lock()
+        self._thread_lock = threading.Lock()
+
+    @classmethod
+    def open(cls, db_path: str) -> "ResultStore":
+        """Opens (creating/migrating as needed) the results database at db_path."""
+        # GUI threads share this connection; access is serialized via _thread_lock.
+        conn = setup_database(db_path, check_same_thread=False)
+        return cls(conn)
+
+    def close(self):
+        self.conn.close()
+
+    # --- technology JSON helpers ---
+    @staticmethod
+    def decode_technology(raw) -> dict | None:
+        """Decodes the technology JSON column; returns None on empty/invalid values."""
+        if not raw:
+            return None
+        try:
+            parsed = json.loads(raw)
+        except (json.JSONDecodeError, TypeError):
+            return None
+        # Only dict payloads are meaningful; anything else (e.g. a bare "5") decodes to None
+        return parsed if isinstance(parsed, dict) else None
+
+    # --- async writes (scanner pipeline) ---
+    async def write_success(self, url: str, final_url: str | None, screenshot_path: str | None,
+                            html_path: str | None, is_login: int, technology: dict | None,
+                            successful_creds: str | None):
+        """Upserts a successful capture row (encodes technology dict to JSON)."""
+        tech_json = json.dumps(technology) if technology else None
+        async with self.db_lock:
+            self.conn.execute('''
+                INSERT INTO results (url, final_url, status, screenshot_path, html_path, is_login, technology, successful_creds)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(url) DO UPDATE SET
+                final_url=excluded.final_url,
+                status=excluded.status,
+                screenshot_path=excluded.screenshot_path,
+                html_path=excluded.html_path,
+                is_login=excluded.is_login,
+                technology=excluded.technology,
+                successful_creds=excluded.successful_creds
+            ''', (url, final_url, "Success", screenshot_path, html_path, is_login, tech_json, successful_creds))
+            self.conn.commit()
+
+    async def write_error(self, url: str, notes: str):
+        """Upserts an error row (status + notes only)."""
+        async with self.db_lock:
+            self.conn.execute('''
+                INSERT INTO results (url, status, notes) VALUES (?, ?, ?)
+                ON CONFLICT(url) DO UPDATE SET status=excluded.status, notes=excluded.notes
+            ''', (url, "Error", notes))
+            self.conn.commit()
+
+    # --- sync reads (GUI / reports / flagging) ---
+    def get(self, url: str) -> ScanResult | None:
+        """Fetches a single row by URL as a ScanResult (technology decoded)."""
+        with self._thread_lock:
+            row = self.conn.execute("SELECT * FROM results WHERE url = ?", (url,)).fetchone()
+        if row is None:
+            return None
+        return ScanResult(
+            url=row['url'], final_url=row['final_url'], status=row['status'],
+            screenshot_path=row['screenshot_path'], html_path=row['html_path'],
+            notes=row['notes'], is_flagged=row['is_flagged'], is_login=row['is_login'],
+            technology=self.decode_technology(row['technology']),
+            successful_creds=row['successful_creds'],
+        )
+
+    def query(self, where: str = "1=1", order_by: str = "id") -> list:
+        """Generic read: returns sqlite3.Row list for the given WHERE/ORDER BY clauses."""
+        with self._thread_lock:
+            return self.conn.execute(f"SELECT * FROM results WHERE {where} ORDER BY {order_by}").fetchall()
+
+    def successful_results(self) -> list:
+        """Rows for the GUI gallery (successful captures, logins first)."""
+        return self.query("status = 'Success'", "successful_creds DESC, is_login DESC, id DESC")
+
+    def failed_results(self) -> list:
+        return self.query("status != 'Success'", "url")
+
+    def flaggable_results(self) -> list:
+        """id/url/screenshot_path rows for interactive flagging."""
+        with self._thread_lock:
+            return self.conn.execute(
+                "SELECT id, url, screenshot_path FROM results WHERE status = 'Success' ORDER BY is_login DESC, url"
+            ).fetchall()
+
+    def flagged_results(self) -> list:
+        """Flagged successful rows for the curated ZIP export."""
+        return self.query("is_flagged = 1 AND status = 'Success'", "id")
+
+    def stats(self) -> dict:
+        """Counts for the GUI stats bar."""
+        with self._thread_lock:
+            cur = self.conn.cursor()
+            total = cur.execute("SELECT COUNT(*) FROM results").fetchone()[0]
+            success = cur.execute("SELECT COUNT(*) FROM results WHERE status = 'Success'").fetchone()[0]
+            failed = cur.execute("SELECT COUNT(*) FROM results WHERE status = 'Error'").fetchone()[0]
+            login_pages = cur.execute("SELECT COUNT(*) FROM results WHERE is_login = 1").fetchone()[0]
+            successful_logins = cur.execute("SELECT COUNT(*) FROM results WHERE successful_creds IS NOT NULL AND successful_creds != ''").fetchone()[0]
+            flagged = cur.execute("SELECT COUNT(*) FROM results WHERE is_flagged = 1").fetchone()[0]
+        return {
+            "total": total, "success": success, "failed": failed,
+            "login_pages": login_pages, "successful_logins": successful_logins,
+            "flagged": flagged,
+        }
+
+    def rescan_error_urls(self) -> list[str]:
+        """URLs whose last scan ended in an error."""
+        with self._thread_lock:
+            rows = self.conn.execute("SELECT url FROM results WHERE status = 'Error'").fetchall()
+        return [row[0] for row in rows]
+
+    # --- sync updates (GUI routes / interactive flagging) ---
+    def set_flagged(self, result_id: int, value: int):
+        with self._thread_lock:
+            self.conn.execute("UPDATE results SET is_flagged = ? WHERE id = ?", (value, result_id))
+            self.conn.commit()
+
+    def toggle_flag(self, result_id: int):
+        with self._thread_lock:
+            self.conn.execute("UPDATE results SET is_flagged = 1 - is_flagged WHERE id = ?", (result_id,))
+            self.conn.commit()
+
+    def toggle_login(self, result_id: int):
+        with self._thread_lock:
+            self.conn.execute("UPDATE results SET is_login = 1 - is_login WHERE id = ?", (result_id,))
+            self.conn.commit()
+
+    def set_note(self, result_id: int, note: str):
+        with self._thread_lock:
+            self.conn.execute("UPDATE results SET notes = ? WHERE id = ?", (note, result_id))
+            self.conn.commit()
 
 # --- Parsers & Data Loading ---
 def load_fingerprint_database(file_path: str):
@@ -567,7 +730,7 @@ def get_header_value(headers: dict, name: str) -> str:
     return headers.get(name.lower()) or headers.get(name) or ""
 
 
-def checkcheck_version_in_range(version: str, version_range: str) -> bool:
+def check_version_in_range(version: str, version_range: str) -> bool:
     """
     Check if a version string falls within a specified range.
 
@@ -1317,20 +1480,44 @@ async def find_and_interact_with_login_form(page, output_dir, base_filename, cre
     return False, None, None, None
 
 # --- Capture & Save ---
-async def scrape_and_save(page, url: str, output_dir: str, base_filename: str, conn, headers, db_lock: asyncio.Lock,
-                          context, nav_timeout_ms: int, detected, auth_type: str, target_creds: list[str], form_overrides: dict|None, max_tries: int):
+@dataclass(frozen=True)
+class ScanConfig:
+    """Per-scan options drilled through process_url / scrape_and_save."""
+    output_dir: str
+    delay: int = 0
+    retries: int = 1
+    nav_timeout_ms: int = 60000
+    extra_probe_paths: list = field(default_factory=list)
+    max_default_tries: int = 5
+    try_default_creds: bool = False
+
+    @classmethod
+    def from_args(cls, args) -> "ScanConfig":
+        return cls(
+            output_dir=args.output,
+            delay=args.delay,
+            retries=args.retries,
+            nav_timeout_ms=args.nav_timeout,
+            extra_probe_paths=args.probe_paths,
+            max_default_tries=args.max_default_tries,
+            try_default_creds=getattr(args, 'try_default_creds', False),
+        )
+
+async def scrape_and_save(page, url: str, base_filename: str, store: ResultStore, headers,
+                          context, detected, auth_type: str, target_creds: list[str], form_overrides: dict|None, config: ScanConfig):
     """Takes screenshot/HTML, tries login (form first, then basic if indicated), fingerprints (provided), and updates DB."""
+    output_dir = config.output_dir
     initial_screenshot_path = os.path.join(output_dir, f"{base_filename}.png")
 
     # Try to find & login via form first (if any creds)
     is_login, login_screenshot_path, successful_creds, final_url_after_login = await find_and_interact_with_login_form(
-        page, output_dir, base_filename, creds_list=target_creds, form_overrides=form_overrides, max_tries=max_tries
+        page, output_dir, base_filename, creds_list=target_creds, form_overrides=form_overrides, max_tries=config.max_default_tries
     )
 
     # If not successful and BASIC is indicated, try BASIC auth explicitly
     basic_success_path = None
     if not successful_creds and auth_type == "basic" and target_creds:
-        cred, acc_url, basic_success_path = await try_basic_auth(url, context, target_creds, output_dir, base_filename, nav_timeout_ms)
+        cred, acc_url, basic_success_path = await try_basic_auth(url, context, target_creds, output_dir, base_filename, config.nav_timeout_ms)
         if cred:
             successful_creds = cred
             final_url_after_login = acc_url
@@ -1375,47 +1562,32 @@ async def scrape_and_save(page, url: str, output_dir: str, base_filename: str, c
         display_name = " ".join([p for p in parts if p]) or tech_info.get("name") or "Unknown"
         tech_info["display"] = display_name
 
-    tech_json = json.dumps(tech_info) if tech_info else None
     final_url = final_url_after_login or page.url
 
-    async with db_lock:
-        cursor = conn.cursor()
-        cursor.execute('''
-            INSERT INTO results (url, final_url, status, screenshot_path, html_path, is_login, technology, successful_creds)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(url) DO UPDATE SET
-            final_url=excluded.final_url,
-            status=excluded.status,
-            screenshot_path=excluded.screenshot_path,
-            html_path=excluded.html_path,
-            is_login=excluded.is_login,
-            technology=excluded.technology,
-            successful_creds=excluded.successful_creds
-        ''', (url, final_url, "Success", final_screenshot_path, html_path, 1 if is_login or successful_creds else 0, tech_json, successful_creds))
-        conn.commit()
+    await store.write_success(url, final_url, final_screenshot_path, html_path,
+                              1 if is_login or successful_creds else 0, tech_info, successful_creds)
     print(f"{Colors.GREEN}[SUCCESS]{Colors.ENDC} Data captured for {url}")
 
 # --- Per-URL orchestration ---
-async def process_url(url: str, output_dir: str, context, delay: int, conn, retries: int, nav_timeout_ms: int, db_lock: asyncio.Lock,
-                      extra_probe_paths: list[str], max_default_tries: int, try_default_creds: bool = False):
+async def process_url(url: str, context, config: ScanConfig, store: ResultStore):
     """Full process for a single URL with retries."""
     base_filename = sanitize_filename(url)
     last_error = ""
 
-    for attempt in range(retries + 1):
+    for attempt in range(config.retries + 1):
         page = None
         response = None
         try:
             page = await context.new_page()
             if attempt > 0:
-                print(f"{Colors.YELLOW}[RETRY]{Colors.ENDC} Retrying {url} (Attempt {attempt + 1}/{retries + 1})...")
+                print(f"{Colors.YELLOW}[RETRY]{Colors.ENDC} Retrying {url} (Attempt {attempt + 1}/{config.retries + 1})...")
             else:
                 print(f"{Colors.BLUE}[INFO]{Colors.ENDC} Trying {url}...")
 
             # Navigate
-            response = await page.goto(url, timeout=nav_timeout_ms, wait_until='domcontentloaded')
+            response = await page.goto(url, timeout=config.nav_timeout_ms, wait_until='domcontentloaded')
             try:
-                await page.wait_for_load_state('networkidle', timeout=min(15000, nav_timeout_ms))
+                await page.wait_for_load_state('networkidle', timeout=min(15000, config.nav_timeout_ms))
             except PlaywrightTimeoutError:
                 pass
 
@@ -1441,8 +1613,8 @@ async def process_url(url: str, output_dir: str, context, delay: int, conn, retr
                 except Exception:
                     headers = {}
 
-            if delay > 0:
-                await page.wait_for_timeout(delay * 1000)
+            if config.delay > 0:
+                await page.wait_for_timeout(config.delay * 1000)
 
             # Acquire HTML, collect artifacts and fingerprint
             try:
@@ -1450,25 +1622,25 @@ async def process_url(url: str, output_dir: str, context, delay: int, conn, retr
             except Exception:
                 html_content = ""
 
-            artifacts = await collect_artifacts(url, html_content, headers, extra_paths=extra_probe_paths)
+            artifacts = await collect_artifacts(url, html_content, headers, extra_paths=config.extra_probe_paths)
             detected = fingerprint_device(artifacts, FINGERPRINT_DB) or {}
             if detected:
                 print(f"{Colors.BLUE}[TECH]{Colors.ENDC} Detected: {detected.get('vendor')} {detected.get('product')} {detected.get('model')} {detected.get('version')} (auth={detected.get('auth_type')}, conf={detected.get('confidence')}) via {detected.get('matched_by')}")
 
             # Choose creds for detected device (only if fingerprinted OR try_default_creds enabled)
-            if detected or try_default_creds:
+            if detected or config.try_default_creds:
                 auth_type, target_creds, form_overrides = pick_creds_for(detected, DEFAULTS_DB, DEFAULT_CREDS)
             else:
                 # Non-fingerprinted site and default creds disabled - skip credential attempts
                 auth_type, target_creds, form_overrides = ("form", [], None)
 
-            await scrape_and_save(page, url, output_dir, base_filename, conn, headers, db_lock,
-                                  context, nav_timeout_ms, detected, auth_type, target_creds, form_overrides, max_default_tries)
+            await scrape_and_save(page, url, base_filename, store, headers,
+                                  context, detected, auth_type, target_creds, form_overrides, config)
             return True
 
         except Exception as e:
             last_error = f"Could not process {url}: {e}".splitlines()[0]
-            if attempt < retries:
+            if attempt < config.retries:
                 await asyncio.sleep(min(2 ** attempt, 10))
             continue
         finally:
@@ -1479,25 +1651,17 @@ async def process_url(url: str, output_dir: str, context, delay: int, conn, retr
                 pass
 
     print(f"{Colors.RED}[ERROR]{Colors.ENDC} {last_error}")
-    async with db_lock:
-        cursor = conn.cursor()
-        cursor.execute('''
-            INSERT INTO results (url, status, notes) VALUES (?, ?, ?)
-            ON CONFLICT(url) DO UPDATE SET status=excluded.status, notes=excluded.notes
-        ''', (url, "Error", last_error))
-        conn.commit()
+    await store.write_error(url, last_error)
     return False
 
 # --- Reporting & Interactive Functions ---
 def interactive_flagging(db_path: str):
     """Starts an interactive session to flag results for the curated report."""
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
-    cursor = conn.cursor()
-
-    results = cursor.execute("SELECT id, url, screenshot_path FROM results WHERE status = 'Success' ORDER BY is_login DESC, url").fetchall()
+    store = ResultStore.open(db_path)
+    results = store.flaggable_results()
     if not results:
         print(f"{Colors.YELLOW}No successful screenshots to flag.{Colors.ENDC}")
+        store.close()
         return
 
     print(f"\n--- {Colors.BLUE}Interactive Flagging Mode{Colors.ENDC} ---")
@@ -1510,31 +1674,27 @@ def interactive_flagging(db_path: str):
         while True:
             choice = input("Flag this item? (y/n/q): ").lower()
             if choice == 'y':
-                cursor.execute("UPDATE results SET is_flagged = 1 WHERE id = ?", (res['id'],))
-                conn.commit()
+                store.set_flagged(res['id'], 1)
                 print(f"{Colors.GREEN}Flagged!{Colors.ENDC}")
                 break
             elif choice == 'n':
                 break
             elif choice == 'q':
                 print("Quitting interactive session.")
-                conn.close()
+                store.close()
                 return
             else:
                 print("Invalid choice. Please enter 'y', 'n', or 'q'.")
-    conn.close()
+    store.close()
     print("\nFlagging complete.")
 
 def generate_html_report(db_path: str, output_dir: str):
     """Generates a detailed HTML report from the database (successful logins are RED)."""
     report_path = os.path.join(output_dir, "report.html")
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
-    cursor = conn.cursor()
-
-    success_results = cursor.execute("SELECT * FROM results WHERE status = 'Success' ORDER BY successful_creds DESC, is_login DESC, url").fetchall()
-    failed_results = cursor.execute("SELECT * FROM results WHERE status != 'Success' ORDER BY url").fetchall()
-    conn.close()
+    store = ResultStore.open(db_path)
+    success_results = store.query("status = 'Success'", "successful_creds DESC, is_login DESC, url")
+    failed_results = store.failed_results()
+    store.close()
 
     html_content = f"""
     <!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>Snapback.py Report</title>
@@ -1582,13 +1742,10 @@ def generate_html_report(db_path: str, output_dir: str):
         display_url = res['final_url'] if res['final_url'] else res['url']
 
         tech_html = ""
-        if res['technology']:
-            try:
-                tech_info = json.loads(res['technology'])
-                label = tech_info.get("display") or tech_info.get("name") or "N/A"
-                tech_html += f"<div><strong>Technology:</strong> {label}</div>"
-            except (json.JSONDecodeError, TypeError):
-                pass
+        tech_info = ResultStore.decode_technology(res['technology'])
+        if tech_info:
+            label = tech_info.get("display") or tech_info.get("name") or "N/A"
+            tech_html += f"<div><strong>Technology:</strong> {label}</div>"
 
         notes_html = f"<div><strong>Notes:</strong> {res['notes']}</div>" if res['notes'] else ""
 
@@ -1620,10 +1777,9 @@ def generate_html_report(db_path: str, output_dir: str):
 def export_curated_report(db_path: str, output_dir: str):
     """Exports flagged items into a ZIP archive."""
     zip_path = os.path.join(output_dir, "curated_report.zip")
-    conn = sqlite3.connect(db_path)
-    conn.row_factory = sqlite3.Row
-    cursor = conn.cursor()
-    flagged_items = cursor.execute("SELECT * FROM results WHERE is_flagged = 1 AND status = 'Success'").fetchall()
+    store = ResultStore.open(db_path)
+    flagged_items = store.flagged_results()
+    store.close()
 
     if not flagged_items:
         print(f"{Colors.YELLOW}[WARNING]{Colors.ENDC} No flagged items found to export.")
@@ -1653,6 +1809,7 @@ def run_gui(output_dir, db_path, args):
     app = Flask(__name__)
     app.config['DB_PATH'] = os.path.abspath(db_path)
     app.config['OUTPUT_DIR'] = os.path.abspath(output_dir)
+    store = ResultStore.open(db_path)
 
     @app.route('/')
     def index():
@@ -1672,11 +1829,7 @@ def run_gui(output_dir, db_path, args):
 
     @app.route('/api/results')
     def get_results():
-        conn = sqlite3.connect(app.config['DB_PATH'])
-        conn.row_factory = sqlite3.Row
-        cursor = conn.cursor()
-        results = cursor.execute("SELECT * FROM results WHERE status = 'Success' ORDER BY successful_creds DESC, is_login DESC, id DESC").fetchall()
-        conn.close()
+        results = store.successful_results()
 
         processed_results = []
         for row in results:
@@ -1702,27 +1855,7 @@ def run_gui(output_dir, db_path, args):
     @app.route('/api/stats')
     def get_stats():
         """Return statistics about scan results."""
-        conn = sqlite3.connect(app.config['DB_PATH'])
-        cursor = conn.cursor()
-
-        # Get counts for each category
-        total = cursor.execute("SELECT COUNT(*) FROM results").fetchone()[0]
-        success = cursor.execute("SELECT COUNT(*) FROM results WHERE status = 'Success'").fetchone()[0]
-        failed = cursor.execute("SELECT COUNT(*) FROM results WHERE status = 'Error'").fetchone()[0]
-        login_pages = cursor.execute("SELECT COUNT(*) FROM results WHERE is_login = 1").fetchone()[0]
-        successful_logins = cursor.execute("SELECT COUNT(*) FROM results WHERE successful_creds IS NOT NULL AND successful_creds != ''").fetchone()[0]
-        flagged = cursor.execute("SELECT COUNT(*) FROM results WHERE is_flagged = 1").fetchone()[0]
-
-        conn.close()
-
-        return jsonify({
-            "total": total,
-            "success": success,
-            "failed": failed,
-            "login_pages": login_pages,
-            "successful_logins": successful_logins,
-            "flagged": flagged
-        })
+        return jsonify(store.stats())
 
     def start_scan_thread(urls, custom_args=None):
         if not urls:
@@ -1778,12 +1911,7 @@ def run_gui(output_dir, db_path, args):
     @app.route('/api/rescan_failed', methods=['POST'])
     def rescan_failed():
         print(f"{Colors.BLUE}[GUI]{Colors.ENDC} Received request to rescan failed URLs.")
-        db_path_local = app.config['DB_PATH']
-        conn = sqlite3.connect(db_path_local)
-        cursor = conn.cursor()
-        error_urls = cursor.execute("SELECT url FROM results WHERE status = 'Error'").fetchall()
-        urls_to_rescan = [row[0] for row in error_urls]
-        conn.close()
+        urls_to_rescan = store.rescan_error_urls()
 
         if not urls_to_rescan:
             return jsonify({"status": "no_errors", "message": "No failed URLs to rescan."})
@@ -1805,31 +1933,19 @@ def run_gui(output_dir, db_path, args):
     @app.route('/api/update_note', methods=['POST'])
     def update_note():
         data = request.json
-        conn = sqlite3.connect(app.config['DB_PATH'])
-        cursor = conn.cursor()
-        cursor.execute("UPDATE results SET notes = ? WHERE id = ?", (data['notes'], data['id']))
-        conn.commit()
-        conn.close()
+        store.set_note(data['id'], data['notes'])
         return jsonify({"status": "success"})
 
     @app.route('/api/toggle_flag', methods=['POST'])
     def toggle_flag():
         data = request.json
-        conn = sqlite3.connect(app.config['DB_PATH'])
-        cursor = conn.cursor()
-        cursor.execute("UPDATE results SET is_flagged = 1 - is_flagged WHERE id = ?", (data['id'],))
-        conn.commit()
-        conn.close()
+        store.toggle_flag(data['id'])
         return jsonify({"status": "success"})
 
     @app.route('/api/toggle_login_status', methods=['POST'])
     def toggle_login_status():
         data = request.json
-        conn = sqlite3.connect(app.config['DB_PATH'])
-        cursor = conn.cursor()
-        cursor.execute("UPDATE results SET is_login = 1 - is_login WHERE id = ?", (data['id'],))
-        conn.commit()
-        conn.close()
+        store.toggle_login(data['id'])
         return jsonify({"status": "success"})
 
     @app.route('/api/try_credentials', methods=['POST'])
@@ -1872,11 +1988,7 @@ def run_gui(output_dir, db_path, args):
 
         where_sql = " AND ".join(where_clauses) if where_clauses else "1=1"
 
-        conn = sqlite3.connect(app.config['DB_PATH'])
-        conn.row_factory = sqlite3.Row
-        cursor = conn.cursor()
-        results = cursor.execute(f"SELECT * FROM results WHERE {where_sql} ORDER BY id DESC").fetchall()
-        conn.close()
+        results = store.query(where_sql, "id DESC")
 
         def get_field_value(row, field, mask_creds=True):
             """Get field value with optional credential masking (for CSV export)."""
@@ -1909,10 +2021,9 @@ def run_gui(output_dir, db_path, args):
                     if field == 'successful_creds' and value and mask_creds:
                         value = mask_credentials(value, reveal=False)
                     if field == 'technology' and value and parse_json_fields:
-                        try:
-                            value = json.loads(value)
-                        except Exception:
-                            pass
+                        parsed_tech = ResultStore.decode_technology(value)
+                        if parsed_tech is not None:
+                            value = parsed_tech
                     record[field] = value
             return record
 
@@ -2021,11 +2132,8 @@ def run_gui(output_dir, db_path, args):
                         continue
                     value = row[field]
                     if field == 'technology' and value:
-                        try:
-                            info = json.loads(value)
-                            value = info.get("display") or info.get("name") or 'N/A'
-                        except Exception:
-                            value = 'N/A'
+                        info = ResultStore.decode_technology(value)
+                        value = (info.get("display") or info.get("name") or 'N/A') if info else 'N/A'
                     if field == 'successful_creds' and value:
                         if do_mask_credentials:
                             value = mask_credentials(value, reveal=False)
@@ -2066,7 +2174,8 @@ async def run_scanner_async(urls, args):
     print(f"{Colors.BLUE}[INFO]{Colors.ENDC} Starting scan on {len(urls)} targets (parallel: {args.concurrency}{rate_info})...")
 
     db_path = os.path.join(args.output, "snapback.db")
-    conn = setup_database(db_path)
+    store = ResultStore.open(db_path)
+    config = ScanConfig.from_args(args)
 
     launch_options = {}
     if args.proxy:
@@ -2083,8 +2192,6 @@ async def run_scanner_async(urls, args):
     global RATE_LIMITER
     RATE_LIMITER = RateLimiter(args.rate_limit)
 
-    db_lock = asyncio.Lock()
-
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=not args.headful, **launch_options)
         context = await browser.new_context(
@@ -2097,17 +2204,13 @@ async def run_scanner_async(urls, args):
         async def bounded_task(u):
             async with semaphore:
                 await RATE_LIMITER.acquire()  # Rate limit before processing
-                try_creds = getattr(args, 'try_default_creds', False)
                 if "://" not in u:
-                    success = await process_url(f"https://{u}", args.output, context, args.delay, conn, args.retries, args.nav_timeout, db_lock,
-                                                extra_probe_paths=args.probe_paths, max_default_tries=args.max_default_tries, try_default_creds=try_creds)
+                    success = await process_url(f"https://{u}", context, config, store)
                     if not success:
                         print(f"{Colors.YELLOW}[FALLBACK]{Colors.ENDC} HTTPS failed for {u}, trying HTTP.")
-                        await process_url(f"http://{u}", args.output, context, args.delay, conn, args.retries, args.nav_timeout, db_lock,
-                                          extra_probe_paths=args.probe_paths, max_default_tries=args.max_default_tries, try_default_creds=try_creds)
+                        await process_url(f"http://{u}", context, config, store)
                 else:
-                    await process_url(u, args.output, context, args.delay, conn, args.retries, args.nav_timeout, db_lock,
-                                      extra_probe_paths=args.probe_paths, max_default_tries=args.max_default_tries, try_default_creds=try_creds)
+                    await process_url(u, context, config, store)
                 SCAN_STATUS['completed'] += 1
                 SCAN_STATUS['message'] = f"Scanning: {SCAN_STATUS['completed']} of {SCAN_STATUS['total']} complete."
 
@@ -2116,7 +2219,7 @@ async def run_scanner_async(urls, args):
         await context.close()
         await browser.close()
 
-    conn.close()
+    store.close()
     generate_html_report(db_path, args.output)
     SCAN_STATUS['running'] = False
     SCAN_STATUS['message'] = "Scan complete."
@@ -2187,13 +2290,11 @@ def main():
         gui_thread.start()
 
     if should_scan:
-        conn = setup_database(db_path)
+        store = ResultStore.open(db_path)
         urls = []
         if args.rescan_errors:
             print(f"{Colors.BLUE}[INFO]{Colors.ENDC} Rescanning URLs with previous errors...")
-            cursor = conn.cursor()
-            error_urls = cursor.execute("SELECT url FROM results WHERE status = 'Error'").fetchall()
-            urls = [row[0] for row in error_urls]
+            urls = store.rescan_error_urls()
         elif args.input_files:
             all_urls = set()
             for input_path in args.input_files:
@@ -2217,7 +2318,7 @@ def main():
                     all_urls.add(u)
             urls = sorted(all_urls)
 
-        conn.close()
+        store.close()
         if urls:
             asyncio.run(run_scanner_async(urls, args))
         else:
