@@ -214,7 +214,8 @@ COOKIE_ACCEPT_PATTERN = re.compile(
 # Login/Sign-in action button/link text patterns (multi-language)
 LOGIN_ACTION_PATTERN = re.compile(
     r"log ?in|login|logon|sign ?in|sign-?on|masuk|sign-in|"
-    r"accéder|iniciar sesión|entrar|accedi|anmelden|connexion|conectar",
+    r"accéder|iniciar sesión|entrar|accedi|anmelden|connexion|conectar|"
+    r"prijav|uloguj|zaloguj|přihlá|войти|вхід|登录|ログイン",
     re.IGNORECASE
 )
 
@@ -242,7 +243,11 @@ LOGIN_HEADING_PATTERN = re.compile(
 )
 
 # Multi-step form "next" button patterns
-NEXT_BUTTON_PATTERN = re.compile(r"Next|Continue|Proceed|Submit", re.IGNORECASE)
+NEXT_BUTTON_PATTERN = re.compile(
+    r"Next|Continue|Proceed|Submit|"
+    r"Nastavi|Dalje|Naprijed|Weiter|Continuer|Continuar|Seguir|Dalej|Pokračuj|Продолжить|次へ|继续",
+    re.IGNORECASE
+)
 
 # --- URL Path Patterns for Auth Flow Detection ---
 # URL paths that indicate an authentication/login flow (never count as successful login)
@@ -494,6 +499,12 @@ class ResultStore:
             ''', (url, "Error", notes))
             self.conn.commit()
 
+    async def delete_url(self, url: str):
+        """Deletes the row for url (used to drop stale error rows after a fallback succeeds)."""
+        async with self.db_lock:
+            self.conn.execute("DELETE FROM results WHERE url = ?", (url,))
+            self.conn.commit()
+
     # --- sync reads (GUI / reports / flagging) ---
     def get(self, url: str) -> ScanResult | None:
         """Fetches a single row by URL as a ScanResult (technology decoded)."""
@@ -688,7 +699,8 @@ def parse_txt_file(file_path: str) -> list:
     """Parses a simple text file."""
     try:
         with open(file_path, 'r', encoding='utf-8', errors='ignore') as f:
-            urls = [line.strip() for line in f if line.strip()]
+            # Split on newlines and commas so mixed separators both work
+            urls = [part.strip() for line in f for part in line.split(',') if part.strip()]
             urls = sorted(set(urls))
             print(f"{Colors.GREEN}[SUCCESS]{Colors.ENDC} Parsed {len(urls)} URLs from TXT: {file_path}")
             return urls
@@ -1093,7 +1105,8 @@ async def try_basic_auth(url, context, creds_list, output_dir, base_filename, na
             continue
         tmp_ctx = await context.browser.new_context(
             http_credentials={"username": user, "password": pwd},
-            viewport=context.viewport_size, user_agent=context.user_agent
+            viewport=context.viewport_size, user_agent=context.user_agent,
+            ignore_https_errors=True
         )
         page = await tmp_ctx.new_page()
         success_dir = os.path.join(output_dir, "successful_logins")
@@ -1360,6 +1373,22 @@ async def find_and_interact_with_login_form(page, output_dir, base_filename, cre
                     if await scope.locator(f'{PASSWORD_FIELD_SELECTOR}:visible').count() == 0:
                         detection_method = "multi-step form"
 
+            # 5b. Modal/dialog form detection (JS login modals: localized inputs & buttons)
+            # Require a continue/submit-style button so newsletter/search dialogs don't match
+            if not detection_method:
+                try:
+                    dialog = page_obj.locator('[role="dialog"]:visible, [aria-modal="true"]:visible').first
+                    if await dialog.count() > 0:
+                        dlg_inputs = dialog.locator(
+                            'input[type="text"]:visible, input[type="email"]:visible, '
+                            'input[type="tel"]:visible, input:not([type]):visible'
+                        )
+                        dlg_next = dialog.locator('button, [role="button"], input[type="submit"]').filter(has_text=NEXT_BUTTON_PATTERN)
+                        if await dlg_inputs.count() > 0 and await dlg_next.count() > 0:
+                            detection_method = "modal dialog form"
+                except (PlaywrightError, PlaywrightTimeoutError):
+                    pass
+
             # 6. URL/Title keyword matching
             if not detection_method:
                 try:
@@ -1439,10 +1468,30 @@ async def find_and_interact_with_login_form(page, output_dir, base_filename, cre
                 href_links = click_scope.locator('a[href*="login" i], a[href*="signin" i], a[href*="logon" i], a[href*="auth" i]')
 
                 candidate_sets = [primary, value_inputs, href_links]
+                candidate_groups = []
                 for cand in candidate_sets:
                     count = await cand.count()
-                    for idx in range(min(count, 4)):
-                        login_element = cand.nth(idx)
+                    candidate_groups.append([cand.nth(i) for i in range(min(count, 4))])
+
+                # Elements of any tag whose aria-label matches the login action pattern
+                # (JS-driven sites often put the login entry on divs/spans with no href)
+                aria_matches = []
+                aria_all = click_scope.locator('[aria-label]')
+                aria_count = await aria_all.count()
+                for ai in range(min(aria_count, 60)):
+                    aria_el = aria_all.nth(ai)
+                    try:
+                        label = await aria_el.get_attribute("aria-label", timeout=500)
+                    except (PlaywrightError, PlaywrightTimeoutError):
+                        continue
+                    if label and LOGIN_ACTION_PATTERN.search(label):
+                        aria_matches.append(aria_el)
+                    if len(aria_matches) >= 4:
+                        break
+                candidate_groups.append(aria_matches)
+
+                for group in candidate_groups:
+                    for login_element in group:
                         try:
                             await login_element.wait_for(state="visible", timeout=2000)
                         except PlaywrightTimeoutError:
@@ -1897,7 +1946,9 @@ def run_gui(output_dir, db_path, args):
 
         elif request.is_json and 'urls' in request.json:
             urls_text = request.json['urls']
-            urls_to_scan = [line.strip() for line in urls_text.splitlines() if line.strip()]
+            # Split on newlines and commas so mixed separators both work (same as parse_txt_file)
+            urls_to_scan = [part.strip() for line in urls_text.splitlines()
+                            for part in line.split(',') if part.strip()]
         else:
             return jsonify({"status": "error", "message": "No file or text URLs provided."}), 400
 
@@ -2197,7 +2248,8 @@ async def run_scanner_async(urls, args):
         context = await browser.new_context(
             user_agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/116.0.0.0 Safari/537.36',
             viewport={'width': 1366, 'height': 768},
-            device_scale_factor=1
+            device_scale_factor=1,
+            ignore_https_errors=True
         )
         semaphore = asyncio.Semaphore(args.concurrency)
 
@@ -2208,7 +2260,10 @@ async def run_scanner_async(urls, args):
                     success = await process_url(f"https://{u}", context, config, store)
                     if not success:
                         print(f"{Colors.YELLOW}[FALLBACK]{Colors.ENDC} HTTPS failed for {u}, trying HTTP.")
-                        await process_url(f"http://{u}", context, config, store)
+                        success = await process_url(f"http://{u}", context, config, store)
+                        if success:
+                            # HTTP fallback worked; the HTTPS error row is just noise now
+                            await store.delete_url(f"https://{u}")
                 else:
                     await process_url(u, context, config, store)
                 SCAN_STATUS['completed'] += 1
